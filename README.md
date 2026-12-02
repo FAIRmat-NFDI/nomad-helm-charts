@@ -92,7 +92,7 @@ Clone this repository and install directly from the charts directory.
 ./helpers/minikube-setup.sh
 ```
 
-Both scripts serve the demo over HTTPS with a self-signed certificate (cert-manager), so accept the browser warning once. Pass `--no-tls` for plain HTTP; `--local-keycloak` always uses HTTP. Over HTTP, the new GUI signs in with `nomad-gui` 2.0.0 or newer (included in the default `v2.0.0` image), which skips PKCE when `services.https` is off; its copy-to-clipboard buttons still need HTTPS.
+Both scripts serve the demo over HTTPS with a self-signed certificate (cert-manager), so accept the browser warning once. Pass `--no-tls` for plain HTTP; `--local-keycloak` always uses HTTP. When running over HTTP, some of the GUI features will not be available because of browser secure context restrictions.
 
 ### Using Kind
 
