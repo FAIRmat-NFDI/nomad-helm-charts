@@ -230,7 +230,7 @@ nomad:
 
   image:
     repository: ghcr.io/fairmat-nfdi/nomad-distro-template
-    tag: v2.0.0
+    tag: v2.0.1
     pullPolicy: Always
 
   # initContainer (added to app + worker) that waits for Temporal to be reachable

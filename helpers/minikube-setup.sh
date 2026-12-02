@@ -32,7 +32,7 @@ done
 # HTTP-only, so keep the whole demo on HTTP when it is used.
 if $LOCAL_KEYCLOAK && $USE_TLS; then
   echo "Note: --local-keycloak is HTTP-only; disabling TLS. Signing in to the new GUI"
-  echo "      over HTTP needs nomad-gui 2.0.0 or newer (the default v2.0.0 image)."
+  echo "      over HTTP needs nomad-gui 2.0.0 or newer."
   USE_TLS=false
 fi
 SCHEME=http

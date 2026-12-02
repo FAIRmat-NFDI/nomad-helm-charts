@@ -45,7 +45,7 @@ nomad:
   enabled: true
   image:
     repository: ghcr.io/fairmat-nfdi/nomad-distro-template
-    tag: v2.0.0
+    tag: v2.0.1
 
   proxy:
     replicaCount: 1
@@ -134,7 +134,7 @@ Pin a specific version rather than using `latest`:
 nomad:
   image:
     repository: ghcr.io/fairmat-nfdi/nomad-distro-template
-    tag: "v2.0.0"
+    tag: "v2.0.1"
 ```
 
 > [!TIP]
