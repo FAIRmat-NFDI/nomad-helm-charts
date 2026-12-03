@@ -57,6 +57,23 @@ See [charts/default/values.yaml](charts/default/values.yaml) for all options, or
 
 > **Quick Note:** By default, user authentication uses the central NOMAD Keycloak server. To configure your own identity provider, see the [Authentication section](charts/default/README.md#authentication-keycloak) in the chart documentation.
 
+### Development Builds
+
+Every push to `develop` publishes a pre-release of the chart to the GitHub Container
+Registry as `<version>-dev.<build>` (for example `2.0.1-dev.57`); other branches can be
+published by running the *Publish Dev Charts* workflow manually. Development builds are
+not in the Helm repository above. Install them from the OCI registry with an explicit
+version (Helm 3.8+, no `helm repo add` needed):
+
+```bash
+helm upgrade --install nomad-oasis oci://ghcr.io/fairmat-nfdi/charts/default \
+  --version 2.0.1-dev.57 -f my-values.yaml
+```
+
+The available versions are listed on the repository's *Packages* page; the workflow run
+summary shows the exact command for each build. Only the 20 most recent development
+builds are kept, so don't rely on them for production.
+
 ### From Source
 
 Clone this repository and install directly from the charts directory.
@@ -75,7 +92,7 @@ Clone this repository and install directly from the charts directory.
 ./helpers/minikube-setup.sh
 ```
 
-Both scripts serve the demo over HTTPS with a self-signed certificate (cert-manager), so accept the browser warning once. Pass `--no-tls` for plain HTTP; `--local-keycloak` always uses HTTP. Over HTTP, the new GUI signs in with `nomad-gui` 2.0.0 or newer (included in the default `v2.0.0` image), which skips PKCE when `services.https` is off; its copy-to-clipboard buttons still need HTTPS.
+Both scripts serve the demo over HTTPS with a self-signed certificate (cert-manager), so accept the browser warning once. Pass `--no-tls` for plain HTTP; `--local-keycloak` always uses HTTP. When running over HTTP, some of the GUI features will not be available because of browser secure context restrictions.
 
 ### Using Kind
 
@@ -118,7 +135,6 @@ All configuration lives under the `nomad` key in your values file. See [`charts/
 | `nomad.proxy`, `nomad.app`, `nomad.worker` | Replica counts, resources, timeouts                        |
 | `nomad.ingress`                            | Ingress class, annotations, TLS, and cert-manager settings |
 | `nomad.secrets`                            | API, Keycloak, and other secrets                           |
-| `nomad.infrastructure`                     | Service host overrides (auto-detected by default)          |
 
 > [!TIP]
 > To access the latest features and improvements, we recommend updating the `nomad.image.tag` to the latest stable version. You can find the available tags in the [GitLab Registry](https://gitlab.mpcdf.mpg.de/nomad-lab/nomad-FAIR/-/container_registry).

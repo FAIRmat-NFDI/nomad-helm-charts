@@ -127,7 +127,6 @@ nomad:
 
     north:
       enabled: true
-      hub_service_api_token: secret-token
       hub_host: nomad-oasis-jupyterhub-hub
       hub_port: 8081
 
@@ -141,7 +140,7 @@ nomad:
 
   image:
     repository: ghcr.io/fairmat-nfdi/nomad-distro-template
-    tag: v2.0.0
+    tag: v2.0.2
     pullPolicy: IfNotPresent
 
   proxy:
@@ -180,14 +179,6 @@ nomad:
         cpu: "500m"
       limits:
         memory: "4Gi"
-
-  infrastructure:
-    mongo:
-      host: ""
-    elastic:
-      host: ""
-    logstash:
-      host: ""
 
   secrets:
     api:

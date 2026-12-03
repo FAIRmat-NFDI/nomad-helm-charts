@@ -70,7 +70,7 @@ fi
 # HTTP-only, so keep the whole demo on HTTP when it is used.
 if $LOCAL_KEYCLOAK && $USE_TLS; then
   echo "Note: --local-keycloak is HTTP-only; disabling TLS. Signing in to the new GUI"
-  echo "      over HTTP needs nomad-gui 2.0.0 or newer (the default v2.0.0 image)."
+  echo "      over HTTP needs nomad-gui 2.0.0 or newer."
   USE_TLS=false
 fi
 SCHEME=http
@@ -141,7 +141,7 @@ helm upgrade --install traefik traefik/traefik \
   --set providers.kubernetesIngressNGINX.enabled=true \
   --set ports.web.transport.respondingTimeouts.readTimeout=0 \
   --set ports.websecure.transport.respondingTimeouts.readTimeout=0 \
-  --set service.type=LoadBalancer \
+  --set service.spec.type=LoadBalancer \
   --wait --timeout 5m
 
 echo ""
