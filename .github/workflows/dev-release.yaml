@@ -6,6 +6,11 @@ name: Publish Dev Charts
 # this registry path only ever holds dev builds.
 #
 # Runs on every push to develop; run it manually ("Run workflow") to publish any other branch.
+# The release pipeline (nomad-releases) runs it on release/X.Y.Z for the test deployment.
+# Builds from release/X.Y.Z are release candidates, <version>-rc.<run number>, and use the
+# release-candidate NORTH images (X.Y.Z-rc, built by nomad-north from its release branch),
+# because X.Y.Z only exists once NORTH is tagged. Only the packaged chart is changed; the
+# release branch keeps the final image tags.
 
 on:
   push:
@@ -64,6 +69,15 @@ jobs:
             base=$(sed -n 's/^version: *//p' "$chart/Chart.yaml" | tr -d '"'"'")
             version="${base%%-*}-dev.${GITHUB_RUN_NUMBER}"
 
+            if [[ "$GITHUB_REF" == refs/heads/release/* ]]; then
+              version="${base%%-*}-rc.${GITHUB_RUN_NUMBER}"
+              if yq -e '.jupyterhub.hub.image.tag' "$chart/values.yaml" > /dev/null; then
+                north="${GITHUB_REF_NAME#release/}-rc"
+                yq -i ".jupyterhub.hub.image.tag = \"${north}\"" "$chart/values.yaml"
+                echo "NORTH hub image for this build: ${north}" >> "$GITHUB_STEP_SUMMARY"
+              fi
+            fi
+
             helm dependency update "$chart"
             helm package "$chart" --version "$version" --destination dist
             helm push "dist/${name}-${version}.tgz" "$registry"
@@ -75,10 +89,10 @@ jobs:
             } >> "$GITHUB_STEP_SUMMARY"
           done
 
-      # Keep the newest 20 dev builds. Every version in this package is a dev build
-      # (releases are not pushed to OCI), so nothing else can be removed. Note that
-      # delete-only-pre-release-versions would match nothing here: for container
-      # packages the version name is the digest, not the tag.
+      # Keep the newest 20 builds. Every version in this package is a dev build or a
+      # release candidate (releases are not pushed to OCI), so nothing else can be
+      # removed. Note that delete-only-pre-release-versions would match nothing here:
+      # for container packages the version name is the digest, not the tag.
       - name: Prune old dev builds
         uses: actions/delete-package-versions@v5
         with:
