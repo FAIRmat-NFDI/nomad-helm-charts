@@ -140,7 +140,7 @@ nomad:
 
   image:
     repository: ghcr.io/fairmat-nfdi/nomad-distro-template
-    tag: v2.0.1
+    tag: v2.0.2
     pullPolicy: IfNotPresent
 
   proxy:
