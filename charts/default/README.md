@@ -45,7 +45,7 @@ nomad:
   enabled: true
   image:
     repository: ghcr.io/fairmat-nfdi/nomad-distro-template
-    tag: v2.0.0
+    tag: v2.0.1
 
   proxy:
     replicaCount: 1
@@ -67,17 +67,23 @@ nomad:
       autoGenerate: true    # Or auto-generate random secret
 ```
 
-### `nomad.infrastructure` (Service Discovery)
-Host overrides for external services. If empty, hosts are auto-computed from the release name.
+### Service hosts (`nomad.config.mongo`, `.elastic`, `.logstash`)
+Each service's host sits next to its other settings in `nomad.config`. If empty,
+the host is computed from the release name and points at the bundled service.
 
 ```yaml
 nomad:
-  infrastructure:
+  config:
     mongo:
       host: ""  # defaults to {{ .Release.Name }}-mongodb
     elastic:
       host: ""  # defaults to {{ .Release.Name }}-elasticsearch
+    logstash:
+      host: ""  # defaults to {{ .Release.Name }}-logstash
 ```
+
+The former `nomad.infrastructure.<service>.host` keys are deprecated but still read
+when the matching `nomad.config.<service>.host` is empty. Move them to `nomad.config`.
 
 ## Customizing Your Installation
 
@@ -128,7 +134,7 @@ Pin a specific version rather than using `latest`:
 nomad:
   image:
     repository: ghcr.io/fairmat-nfdi/nomad-distro-template
-    tag: "v2.0.0"
+    tag: "v2.0.1"
 ```
 
 > [!TIP]
@@ -219,6 +225,47 @@ mongodb:
 > [!WARNING]
 > Disabling MongoDB authentication is not recommended for production. Even within a Kubernetes cluster, any pod in the same namespace can access an unauthenticated MongoDB instance.
 
+NOMAD connects as `root`. The password is not written into `nomad.yaml`; the app and
+every worker read it from the MongoDB secret as `NOMAD_MONGO_PASSWORD`.
+
+The data PVC (`<release>-mongodb-data`) carries `helm.sh/resource-policy: keep`, so
+`helm uninstall` or switching `mongodb.enabled` off leaves it and its data in place.
+Delete it with `kubectl delete pvc` when no longer needed, or set
+`mongodb.persistence.resourcePolicy: ""` to let Helm delete it. Helm reads the
+annotation from the live PVC, so a release installed with an older chart needs one
+`helm upgrade` with this chart before the PVC is protected.
+
+**External MongoDB.** Disable the bundled one and point NOMAD at yours. The password
+comes from a Secret you create in the release namespace:
+
+```yaml
+mongodb:
+  enabled: false
+nomad:
+  config:
+    mongo:
+      host: mongo.example.org   # or a full URI: mongodb+srv://cluster0.example.net/?authSource=admin&tls=true
+      port: 27017
+      db_name: nomad_oasis
+      username: nomad
+  secrets:
+    mongo:
+      existingSecret: nomad-mongo   # kubectl create secret generic nomad-mongo --from-literal=password=...
+      key: password
+```
+
+Without `authSource` in the host, NOMAD authenticates against the `admin` database.
+
+Without these settings (and with `mongodb.auth.enabled`, the default), an external
+MongoDB is accessed as `root` as in earlier chart versions: with
+`mongodb.auth.rootPassword` or, if that is empty, the password of an existing
+`<release>-mongodb` Secret (key `mongodb-root-password`), written into the host URI in
+`nomad.yaml`. Prefer the settings above, which keep the password out of the ConfigMap;
+the Secret lookup also needs cluster access, so `helm template` renders no credentials.
+
+Switching an existing release to an external MongoDB does not move its data; copy it
+first (for example with `mongodump`/`mongorestore`).
+
 ### Elasticsearch (`elasticsearch`)
 
 The chart runs a single-node **Elasticsearch 9** (`docker.elastic.co/elasticsearch/elasticsearch:9.5.0`)
@@ -257,11 +304,9 @@ To use an external cluster instead, disable the bundled one and point NOMAD at i
 elasticsearch:
   enabled: false
 nomad:
-  infrastructure:
-    elastic:
-      host: my-elasticsearch.example.org
   config:
     elastic:
+      host: my-elasticsearch.example.org
       version: "9"   # or "7" for an ES7 cluster (deprecated)
       scheme: http
 ```
@@ -294,8 +339,144 @@ for the guide's reindex option. Delete that volume yourself once it's no longer 
 The install fails with a message if `esConfig`, `volumeClaimTemplate`, a non-9.x
 `imageTag` or `replicas` > 1 is still set.
 
-With an external cluster (`nomad.infrastructure.elastic.host`), NOMAD 2.x can still talk
+With an external cluster (`nomad.config.elastic.host`), NOMAD 2.x can still talk
 to Elasticsearch 7 if you set `nomad.config.elastic.version: "7"`, but that support is deprecated.
+
+## Optional heavy app pool
+
+Most installations do not need a separate heavy app pool. Leave
+`nomad.app.heavy.enabled: false` (the default) to serve all API traffic with the
+normal app pods.
+
+If sustained download traffic is affecting API responsiveness, enable a separate
+pool to isolate raw data and archive requests from the normal app pods. This can
+help prevent download load from degrading the rest of the deployment. Configure
+its replica count and resource requests/limits to fit your workload:
+
+```yaml
+nomad:
+  app:
+    heavy:
+      enabled: true
+      replicaCount: 2
+      resources:
+        requests:
+          cpu: "500m"
+          memory: "1Gi"
+        limits:
+          cpu: "2"
+          memory: "4Gi"
+```
+
+`replicaCount` defaults to 1 and must be at least 1 when enabled. `resources`
+defaults to `null`, inheriting `nomad.app.resources`; an explicit map replaces
+those requests and limits. Other settings, including the image, worker count,
+security, scheduling, volumes, and credentials, are shared with `nomad.app`.
+
+When enabled, the proxy sends these endpoints to the `app-heavy` Service:
+
+- Upload raw files/ZIPs and raw directory listings (`uploads/{id}/raw`,
+  `uploads/{id}/raw/...`, and `uploads/{id}/rawdir...`).
+- Entry raw files/ZIPs, raw queries, and directory listings
+  (`entries/{id}/raw...`, `entries/raw[/query]`, and `entries/{id}/rawdir`).
+- Collection and per-entry archive queries/downloads (`entries/archive...` and
+  `entries/{id}/archive...`).
+
+Other routes, including upload creation/imports, bundle imports/exports, generic
+download/export routes, and the GUI, continue to use the normal app. Raw writes
+sharing a routed raw endpoint also use the heavy pool. Disabling the option
+removes the heavy Deployment and Service and restores all API routes to the normal
+app. The proxy rolls out automatically when its routing configuration changes.
+
+The separate pods still share storage, databases, nodes, and network capacity;
+size their resources and the cluster for the expected load. For multiple app
+replicas on different nodes, use shared persistent storage or an appropriate S3
+setup rather than independent node-local data directories.
+
+## Optional proxy rate limits
+
+`nomad.proxy.rateLimits.enabled` defaults to `false`. Enable it to protect expensive
+endpoints, whether or not the heavy app pool is enabled. Limits and routing are
+configured independently. The defaults below follow the ops deployment's two budgets:
+
+| Budget | Endpoints | Default request limit | Default concurrent requests |
+| --- | --- | --- | --- |
+| Heavy, per client IP | Full upload/entry raw ZIPs, collection archive queries/downloads, entry raw queries | 12 requests/minute, no burst | 1 |
+| Heavy, all clients | Same heavy endpoints | 20 requests/second, burst 4 | 64 |
+| Medium, per client IP | Individual raw files, directory listings, per-entry archives, OPTIMADE structures | 1 request/second, burst 10 | No cap |
+
+Each budget is shared across its endpoints. Individual entry raw files use the
+medium budget, as do individual upload raw files. OPTIMADE requests stay on the
+normal app even when the heavy pool is enabled. Generic downloads, exports, bundle
+imports/exports, and other API/GUI routes retain their existing behavior.
+
+```yaml
+nomad:
+  proxy:
+    rateLimits:
+      enabled: true
+      heavy:
+        enabled: true
+        perIp:
+          enabled: true
+          rate: 12r/m
+          burst: 0
+          maxConnections: 1
+        global:
+          enabled: true
+          rate: 20r/s
+          burst: 4
+          maxConnections: 64
+      medium:
+        enabled: true
+        rate: 1r/s
+        burst: 10
+```
+
+Use `heavy.enabled` or `medium.enabled` to disable a whole budget, or
+`heavy.perIp.enabled` / `heavy.global.enabled` to disable either heavy policy.
+Within an enabled policy, `rate: ""` disables request-rate limiting and
+`maxConnections: 0` disables its concurrency cap. A rate uses NGINX syntax such as
+`12r/m` or `1r/s`; `burst: 0` allows no excess requests. `nodelay: true` (the default)
+serves allowed bursts immediately; set it to `false` to queue them. Shared memory
+zone size is configured with `rateLimits.zoneSize` (default `10m` per zone).
+
+Exceeded limits return JSON with HTTP 429 and a `Retry-After` header, configurable
+with `heavy.retryAfter` (default 5 seconds) and `medium.retryAfter` (1 second).
+Raw upload/file endpoints only consume a budget for GET requests; writes using
+those same routes bypass both request and concurrency limits. Archive POST queries
+remain limited.
+
+Limits apply per proxy pod, shared between its NGINX workers. With multiple proxy
+replicas, the global budget is per replica, not a cluster-wide cap.
+Existing ingress connection limits (`nomad.ingress.limitConnections` and
+`limitConnectionsApi`) remain separate and can reject a request before it reaches
+the proxy.
+
+### Client IPs behind an ingress
+
+When the proxy sits behind an ingress, configure the trusted proxy addresses so
+per-IP limits identify the actual client. For example, replacing the example
+network with your ingress proxy's source addresses:
+
+```yaml
+nomad:
+  proxy:
+    realIp:
+      enabled: true
+      trustedAddresses:
+        - 10.42.0.0/16
+      header: X-Forwarded-For
+      recursive: true
+```
+
+`realIp.enabled` defaults to `false`; enabling it requires a nonempty
+`trustedAddresses` list. Trust only proxies that correctly set the client IP header.
+Without this configuration, limits use the connecting peer's address, which may be
+an ingress address shared by many clients. See NGINX's
+[real IP module](https://nginx.org/en/docs/http/ngx_http_realip_module.html) and
+[request limiting module](https://nginx.org/en/docs/http/ngx_http_limit_req_module.html)
+for the underlying directives.
 
 ## Persistence / Storage
 
@@ -392,6 +573,35 @@ When `existingClaim` is set, the chart references that PVC directly and does not
        enabled: true
        storageClass: efs-sc
    ```
+
+### S3 public storage
+
+`nomad.config.fs.public_fs` is passed through to NOMAD, including endpoint options,
+read modes, redirects, and storage gateway settings. For example:
+
+```yaml
+nomad:
+  config:
+    fs:
+      s3Secret: nomad-s3
+      public_fs:
+        protocol: s3
+        bucket: nomad-public
+        simplify_path: true
+        read_mode: remote_then_local
+        extra:
+          client_kwargs:
+            endpoint_url: https://s3.example.org
+```
+
+Create `nomad-s3` in the release namespace with keys `access-key` and `secret-key`.
+The app and all worker types receive `AWS_ACCESS_KEY_ID` and
+`AWS_SECRET_ACCESS_KEY` from that Secret. Set `fs.s3AccessKeyIdKey` and
+`fs.s3SecretAccessKeyKey` to use other key names. Leave `s3Secret` empty to use
+credentials supplied by the AWS credential chain, including workload identity.
+Credentials do not need to appear in `public_fs.extra` or the ConfigMap.
+
+Existing public and staging volumes remain available for local fallback and staging.
 
 ### Staging volume with in-memory storage
 
@@ -582,6 +792,9 @@ curl -I http://localhost:8080/
 helm uninstall nomad-oasis
 ```
 
+The MongoDB data PVC is kept (see [MongoDB](#mongodb-mongodb)), as are the volumes
+created by the Elasticsearch and PostgreSQL StatefulSets.
+
 ## Values Files
 
 | File | Description |
@@ -590,6 +803,48 @@ helm uninstall nomad-oasis
 | [`custom-values/minikube.yaml`](custom-values/minikube.yaml) | Minikube local development with all services enabled |
 | [`custom-values/kind.yaml`](custom-values/kind.yaml) | Kind local development with all services enabled |
 | [`custom-values/aws.yaml`](custom-values/aws.yaml) | AWS EKS with ALB ingress and EFS/EBS storage |
+
+## Prometheus monitoring
+
+The chart can create Prometheus Operator monitors for the app services and
+Temporal worker pods. Install the `ServiceMonitor` and `PodMonitor` CRDs for
+the monitor types you enable, then enable their corresponding metrics endpoints:
+
+```yaml
+nomad:
+  config:
+    telemetry:
+      metrics:
+        api_prometheus_enabled: true
+    temporal:
+      prometheus_bind_address:
+        enabled: true
+  monitoring:
+    serviceMonitor:
+      enabled: true
+      namespace: monitoring
+      additionalLabels:
+        release: prometheus-stack
+    podMonitor:
+      enabled: true
+      namespace: monitoring
+      additionalLabels:
+        release: prometheus-stack
+```
+
+The app monitor uses `nomad.config.services.api_base_path` plus `/metrics`.
+The proxy returns HTTP 404 for this endpoint. Prometheus scrapes it directly
+through the app Services.
+The pod monitors use the workers' named `metrics` port. The `worker` monitor
+is created even when the worker scales to zero. The `cpuworker` and `gpuworker`
+monitors are created when their component has a positive replica count.
+Set `namespace` to the namespace where Prometheus selects monitors and
+`additionalLabels` to labels required by its monitor selector. Both monitor
+types are disabled by default.
+
+For offline `helm template` rendering, pass `--api-versions
+monitoring.coreos.com/v1/ServiceMonitor` and/or `--api-versions
+monitoring.coreos.com/v1/PodMonitor` for the monitor types you enable.
 
 ## Temporal Workflow Engine
 
@@ -615,11 +870,99 @@ postgresql:
   enabled: true  # Required for Temporal persistence
 ```
 
+**Release names other than `nomad-oasis`.** The Temporal and JupyterHub subcharts take
+these addresses verbatim, so their defaults assume the release is called `nomad-oasis`.
+Any other release name must override them; the install fails with the exact `--set`
+lines when one still holds the `nomad-oasis` default:
+
+```yaml
+temporal:
+  server:
+    config:
+      publicClient:
+        hostPort: "<release>-temporal-frontend:7233"
+      persistence:
+        default:
+          sql:
+            host: "<release>-postgresql"
+        visibility:
+          sql:
+            host: "<release>-postgresql"
+jupyterhub:   # only when jupyterhub.enabled
+  hub:
+    extraEnv:
+      NOMAD_API_URL: http://<release>-nomad-app:8000/backend/api/v1  # <release>-app if the release name contains "nomad"
+```
+
+**External PostgreSQL.** Set `postgresql.enabled: false`, point both
+`temporal.server.config.persistence.{default,visibility}.sql` blocks at your server
+(`host`, `port`, `user`, and `existingSecret` for the password), and create the
+`temporal` and `temporal_visibility` databases yourself. The Temporal schema jobs
+create the tables.
+
 After installation, you may need to create the default namespace manually:
 ```bash
 kubectl exec -it $(kubectl get pod -l app.kubernetes.io/name=temporal,app.kubernetes.io/component=admintools -o jsonpath='{.items[0].metadata.name}') \
   -- tctl --address nomad-oasis-temporal-frontend:7233 namespace register default --retention 168h
 ```
+
+### External Temporal, TLS, OIDC, and processing limits
+
+TLS and OIDC are disabled by default. The standard bundled Temporal setup needs
+no OIDC tokens, client secrets, or TLS certificates; the settings below are optional
+and only needed when connecting to a cluster that requires them.
+
+NOMAD Temporal options under `nomad.config.temporal` are passed through, including
+`entry_concurrency_target`, `entry_workflow_batch_concurrency`,
+`entry_activity_batch_size`, `graceful_shutdown_timeout`, `processing_timeouts`,
+and `internal_worker` / `cpu_worker` / `gpu_worker` settings. Unset concurrency
+options retain NOMAD's defaults. The chart's `ui_enabled` and structured
+`prometheus_bind_address` options retain their existing behavior.
+
+```yaml
+nomad:
+  temporalInit:
+    enabled: false
+  config:
+    temporal:
+      host: temporal.example.org
+      port: 7233
+      namespace: nomad
+      use_tls: true
+      tls_domain: temporal.example.org
+      tls_server_root_ca_cert: /etc/ssl/certs/ca-certificates.crt
+      entry_concurrency_target: 15
+      entry_workflow_batch_concurrency: 1
+      entry_activity_batch_size: 5
+      graceful_shutdown_timeout: 120
+      processing_timeouts:
+        internal_processing_heartbeat_timeout: 900
+      oidc:
+        enabled: true
+        token_url: https://identity.example.org/realms/nomad/protocol/openid-connect/token
+        client_id: nomad
+  secrets:
+    temporal:
+      oidc:
+        existingSecret: nomad-temporal-oidc
+        key: oidc
+
+temporal:
+  enabled: false
+```
+
+For an external secured cluster, provision the Temporal namespace separately and
+set `nomad.temporalInit.enabled: false`: the bundled namespace init container
+uses an unauthenticated plaintext CLI connection. PostgreSQL can also be disabled
+if no bundled service needs it. For custom CA or mTLS files, use the existing
+`nomad.volumes` and `nomad.volumeMounts` settings to mount them on the app and workers.
+Set worker pod termination grace periods longer than the configured shutdown timeout.
+
+The referenced Secret's `oidc` key contains a JSON object, for example
+`{"client_secret":"YOUR_CLIENT_SECRET"}`. The app and every worker receive it as
+`NOMAD_TEMPORAL_OIDC`; NOMAD merges it with the non-secret OIDC settings from
+`nomad.yaml`. You can also put the entire OIDC object in this Secret. No Secret
+lookup or credential interpolation into the ConfigMap is performed.
 
 ## Authentication (Keycloak)
 
@@ -757,13 +1100,20 @@ nomad:
   config:
     north:
       enabled: true
-      hub_service_api_token: "your-secure-token"  # Used for NOMAD-JupyterHub communication
       hub_host: nomad-oasis-jupyterhub-hub        # JupyterHub hub service name
       hub_port: 8081                               # JupyterHub hub service port
       tools:
         options:
           jupyter:
             image: ghcr.io/fairmat-nfdi/nomad-distro-template/jupyter:main
+
+  secrets:
+    north:
+      hubServiceApiToken:
+        # Shared by NOMAD and the hub; the hub reads the same Secret through
+        # jupyterhub.hub.extraEnv.NOMAD_NORTH_HUB_SERVICE_API_TOKEN (default:
+        # nomad-hub-service-api-token, key token).
+        existingSecret: nomad-hub-service-api-token
 
 jupyterhub:
   enabled: true
@@ -785,9 +1135,11 @@ kubectl create secret generic nomad-hub-service-api-token \
   --from-literal=token=$(openssl rand -hex 32)
 ```
 
+The chart fails to render if NOMAD and the hub would read the token from different Secrets or keys, and names the `--set` flags that align them.
+
 When enabled, the chart will:
 1. Deploy the JupyterHub subchart
-2. Configure nginx proxy to route `/api_base_path/north/` to JupyterHub
+2. Configure nginx proxy to route `/api_base_path/north/` to JupyterHub (only when `jupyterhub.enabled`; with NORTH pointed at a hub outside this release, route it yourself)
 3. Configure OAuth authentication via Keycloak
 
 ### Custom Tools

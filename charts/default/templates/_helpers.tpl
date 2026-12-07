@@ -158,6 +158,45 @@ return 302 {{ index . .default }};
 {{- $warnings | toJson }}
 {{- end }}
 
+{{/* Render a Prometheus Operator monitor for each selected component. */}}
+{{- define "nomad.monitor" -}}
+{{- $apiVersion := "monitoring.coreos.com/v1" -}}
+{{- $api := printf "%s/%s" $apiVersion .kind -}}
+{{- if not (.root.Capabilities.APIVersions.Has $api) -}}
+{{- fail (printf "Install the Prometheus Operator %s CRD before enabling this monitor. For offline rendering, pass --api-versions %s." .kind $api) -}}
+{{- end -}}
+{{- $chartLabels := include "nomad.labels" .root | fromYaml -}}
+{{- $additionalLabels := .settings.additionalLabels | default dict -}}
+{{- range $component := .components }}
+{{- $labels := mergeOverwrite (dict) $chartLabels (dict "app.kubernetes.io/component" $component) $additionalLabels }}
+---
+apiVersion: {{ $apiVersion }}
+kind: {{ $.kind }}
+metadata:
+  name: {{ include "nomad.fullname" $.root }}-{{ $component }}-metrics
+  {{- with $.settings.namespace }}
+  namespace: {{ . }}
+  {{- end }}
+  labels:
+    {{- toYaml $labels | nindent 4 }}
+spec:
+  namespaceSelector:
+    matchNames:
+      - {{ $.root.Release.Namespace }}
+  selector:
+    matchLabels:
+      {{- include "nomad.selectorLabels" $.root | nindent 6 }}
+      app.kubernetes.io/component: {{ $component }}
+  {{ $.endpointsKey }}:
+    - port: {{ $.port }}
+      path: {{ $.path }}
+      interval: {{ $.settings.interval }}
+      {{- with $.settings.scrapeTimeout }}
+      scrapeTimeout: {{ . }}
+      {{- end }}
+{{- end }}
+{{- end }}
+
 {{/*
 Generate a volume definition for a data volume.
 Supports hostPath (default) or PVC when persistence is enabled.
@@ -248,14 +287,24 @@ spec:
 
 {{/*
 Elasticsearch. The chart bundles a single-node Elasticsearch 9 StatefulSet
-(<release>-elasticsearch); nomad.infrastructure.elastic.host points NOMAD elsewhere.
+(<release>-elasticsearch); nomad.config.elastic.host points NOMAD elsewhere.
 */}}
 {{- define "nomad.elastic.serviceName" -}}
 {{- printf "%s-elasticsearch" .Release.Name -}}
 {{- end }}
 
+{{/*
+Host of an external service (mongo, elastic, logstash): nomad.config.<service>.host,
+else the deprecated nomad.infrastructure.<service>.host (chart <= 2.0), else "".
+Usage: include "nomad.serviceHost" (dict "root" . "service" "mongo")
+*/}}
+{{- define "nomad.serviceHost" -}}
+{{- $config := index .root.Values.nomad.config .service | default dict -}}
+{{- $config.host | default (dig "infrastructure" .service "host" "" .root.Values.nomad) -}}
+{{- end }}
+
 {{- define "nomad.elastic.host" -}}
-{{- .Values.nomad.infrastructure.elastic.host | default (include "nomad.elastic.serviceName" .) -}}
+{{- include "nomad.serviceHost" (dict "root" . "service" "elastic") | default (include "nomad.elastic.serviceName" .) -}}
 {{- end }}
 
 {{- define "nomad.elastic.version" -}}
@@ -293,4 +342,92 @@ check). Writes /proc directly so it works on images without the sysctl binary.
   securityContext:
     privileged: true
     runAsUser: 0
+{{- end }}
+
+
+{{/* Credentials shared by the API and all Temporal worker types. */}}
+{{/*
+Elasticsearch basic auth. NOMAD only authenticates when both username and
+password are set, so the username defaults to "elastic" once a password secret
+is configured. The password is passed as NOMAD_ELASTIC_PASSWORD.
+*/}}
+{{- define "nomad.elastic.username" -}}
+{{- if .Values.nomad.config.elastic.username -}}
+{{- .Values.nomad.config.elastic.username -}}
+{{- else if .Values.nomad.secrets.elastic.existingSecret -}}
+elastic
+{{- end -}}
+{{- end }}
+
+{{- define "nomad.elasticAuthEnv" -}}
+{{- with .Values.nomad.secrets.elastic }}
+{{- if .existingSecret }}
+- name: NOMAD_ELASTIC_PASSWORD
+  valueFrom:
+    secretKeyRef:
+      name: {{ .existingSecret | quote }}
+      key: {{ .key | default "elastic" | quote }}
+{{- end }}
+{{- end }}
+{{- end }}
+
+{{/*
+MongoDB credentials. The password never goes into nomad.yaml (a ConfigMap); NOMAD
+reads it from NOMAD_MONGO_PASSWORD, taken from nomad.secrets.mongo.existingSecret
+(external MongoDB) or, for the bundled MongoDB with auth, from its root password
+Secret (mongodb.auth.existingSecret, else <release>-mongodb). NOMAD authenticates
+only when both username and password are set; without authSource in the host URI
+it authenticates against the admin database.
+*/}}
+{{- define "nomad.mongo.secretName" -}}
+{{- if .Values.nomad.secrets.mongo.existingSecret -}}
+{{- .Values.nomad.secrets.mongo.existingSecret -}}
+{{- else if and .Values.mongodb.enabled .Values.mongodb.auth.enabled -}}
+{{- .Values.mongodb.auth.existingSecret | default (printf "%s-mongodb" .Release.Name) -}}
+{{- end -}}
+{{- end }}
+
+{{- define "nomad.mongo.username" -}}
+{{- if .Values.nomad.config.mongo.username -}}
+{{- .Values.nomad.config.mongo.username -}}
+{{- else if .Values.nomad.secrets.mongo.existingSecret -}}
+{{- fail "nomad.config.mongo.username must be set when nomad.secrets.mongo.existingSecret is set" -}}
+{{- else if and .Values.mongodb.enabled .Values.mongodb.auth.enabled -}}
+root
+{{- end -}}
+{{- end }}
+
+{{- define "nomad.mongoAuthEnv" -}}
+{{- with include "nomad.mongo.secretName" . }}
+- name: NOMAD_MONGO_PASSWORD
+  valueFrom:
+    secretKeyRef:
+      name: {{ . | quote }}
+      key: {{ ternary ($.Values.nomad.secrets.mongo.key | default "password") "mongodb-root-password" (not (empty $.Values.nomad.secrets.mongo.existingSecret)) | quote }}
+{{- end }}
+{{- end }}
+
+{{- define "nomad.storageTemporalEnv" -}}
+{{- $fs := .Values.nomad.config.fs -}}
+{{- if $fs.s3Secret }}
+- name: AWS_ACCESS_KEY_ID
+  valueFrom:
+    secretKeyRef:
+      name: {{ $fs.s3Secret | quote }}
+      key: {{ $fs.s3AccessKeyIdKey | quote }}
+- name: AWS_SECRET_ACCESS_KEY
+  valueFrom:
+    secretKeyRef:
+      name: {{ $fs.s3Secret | quote }}
+      key: {{ $fs.s3SecretAccessKeyKey | quote }}
+{{- end }}
+{{- with .Values.nomad.secrets.temporal.oidc }}
+{{- if .existingSecret }}
+- name: NOMAD_TEMPORAL_OIDC
+  valueFrom:
+    secretKeyRef:
+      name: {{ .existingSecret | quote }}
+      key: {{ .key | quote }}
+{{- end }}
+{{- end }}
 {{- end }}
