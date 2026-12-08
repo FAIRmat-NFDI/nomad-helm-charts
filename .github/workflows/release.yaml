@@ -1,13 +1,83 @@
 name: Release Charts
 
+# Pushing a vX.Y.Z tag on main releases the chart:
+#   verify  -> the tag is a release tag on main, the chart is set to the release
+#              (Chart.yaml version/appVersion, image tags in values.yaml and the
+#              kind/minikube values) and the NOMAD and NORTH images it uses exist
+#   release -> chart-releaser packages charts/default X.Y.Z, creates the GitHub
+#              release vX.Y.Z with the .tgz and adds it to the Helm repository
+#              index on gh-pages; then both are checked
+# Re-running is safe: chart-releaser skips a release that already exists.
 on:
   push:
     tags:
-      - "v*.*.*"
-  workflow_dispatch:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+
+permissions: {}
 
 jobs:
+  verify:
+    name: Verify tag
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check that the tag is a vX.Y.Z tag on main
+        run: |
+          if [[ ! "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::$GITHUB_REF_NAME is not a vX.Y.Z release tag"
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::Tag $GITHUB_REF_NAME points to a commit that is not on main"
+            exit 1
+          fi
+
+      # NOMAD images are tagged vX.Y.Z (nomad-distro-template), NORTH images X.Y.Z.
+      - name: Check that the chart is set to the release
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          errors=0
+          check() {  # <file> <yq path> <expected value>
+            actual=$(yq "$2" "$1")
+            if [[ "$actual" != "$3" ]]; then
+              echo "::error file=$1::$2 is '$actual', expected '$3'"
+              errors=1
+            fi
+          }
+          check charts/default/Chart.yaml .version "$version"
+          check charts/default/Chart.yaml .appVersion "$version"
+          check charts/default/values.yaml .nomad.image.tag "$GITHUB_REF_NAME"
+          check charts/default/values.yaml .jupyterhub.hub.image.tag "$version"
+          check charts/default/custom-values/kind.yaml .nomad.image.tag "$GITHUB_REF_NAME"
+          check charts/default/custom-values/minikube.yaml .nomad.image.tag "$GITHUB_REF_NAME"
+          exit "$errors"
+
+      - name: Check that the chart's images are published
+        run: |
+          values=charts/default/values.yaml
+          errors=0
+          for image in \
+            "$(yq '.nomad.image.repository + ":" + .nomad.image.tag' "$values")" \
+            "$(yq '.jupyterhub.hub.image.name + ":" + .jupyterhub.hub.image.tag' "$values")"
+          do
+            if docker manifest inspect "$image" > /dev/null; then
+              echo "Found $image"
+            else
+              echo "::error::Image $image does not exist: release nomad-distro-template and nomad-north first"
+              errors=1
+            fi
+          done
+          exit "$errors"
+
   release:
+    name: Release chart
+    needs: verify
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -17,22 +87,6 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
-
-      - name: Verify tag is on main and matches Chart.yaml version
-        run: |
-          if [[ "$GITHUB_REF_TYPE" != "tag" ]]; then
-            echo "::error::Releases must run from a vX.Y.Z tag, got $GITHUB_REF_TYPE '$GITHUB_REF_NAME'"
-            exit 1
-          fi
-          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
-            echo "::error::Tag $GITHUB_REF_NAME points to a commit that is not on main"
-            exit 1
-          fi
-          chart_version=$(yq '.version' charts/default/Chart.yaml)
-          if [[ "${GITHUB_REF_NAME#v}" != "$chart_version" ]]; then
-            echo "::error::Tag $GITHUB_REF_NAME does not match Chart.yaml version $chart_version"
-            exit 1
-          fi
 
       - name: Configure Git
         run: |
@@ -69,3 +123,23 @@ jobs:
           charts_dir: charts
           config: .github/cr.yaml
           skip_existing: true
+
+      # chart-releaser only releases charts that changed since the previous tag and
+      # reports success when it skips one, so check the result.
+      - name: Check the GitHub release and the Helm repository index
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          asset="default-${version}.tgz"
+          if ! gh release view "$GITHUB_REF_NAME" --json assets --jq '.assets[].name' | grep -qxF "$asset"; then
+            echo "::error::GitHub release $GITHUB_REF_NAME with $asset does not exist"
+            exit 1
+          fi
+          git fetch origin gh-pages
+          if ! git show origin/gh-pages:index.yaml \
+              | yq -e ".entries.default[] | select(.version == \"$version\")" > /dev/null; then
+            echo "::error::Chart default $version is not in index.yaml on gh-pages"
+            exit 1
+          fi
+          echo "Released chart default $version"
