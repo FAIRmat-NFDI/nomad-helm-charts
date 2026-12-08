@@ -22,8 +22,7 @@ To exclude a PR from the changelog entirely, apply the `skip-changelog` label.
 
 ## Releases
 
-Charts are released by pushing a `vX.Y.Z` tag on `main` (normally done by the NOMAD
-release pipeline). This runs [release.yaml](.github/workflows/release.yaml), which:
+Charts are released by pushing a `vX.Y.Z` tag on `main`. This runs [release.yaml](.github/workflows/release.yaml), which:
 
 1. checks that the tag is on `main` and that the chart is set to the release:
    `version` and `appVersion` in `Chart.yaml` are `X.Y.Z`, `nomad.image.tag` is
